@@ -1,14 +1,22 @@
 # image outputs
 *.png
 
-# image metadata
-*.json
-
-# image inputs
+# Ignore outputs globally
 *.DNG
-
-# npy
+*.json
 *.npy
+
+# Exceptions for test/example and calibration folders
+# This is not active due to github free storage limits, host example inputs elsewhere instead.
+#!example_inputs/
+#!example_inputs/**
+#!example_outputs/
+#!example_outputs/**
+#!cameras/
+#!cameras/**
+
+# PNG
+*.png
 
 # zip
 *.zip
