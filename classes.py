@@ -37,6 +37,7 @@ class Ispeximage(object):
                  calibration_root = 'cameras',
                  output_plots=False,
                  type='observation'):
+
         """
         Initialize the Ispeximage object with the path to the dng image file,
           camera profile, and output directory (if producing plots).
@@ -142,7 +143,7 @@ class Ispeximage(object):
             self.wl_calib_qp = None
             self.wl_calib_qm = None
         elif self.type == 'observation':
-            self.wl_calib_qp, self.wl_calib_qm = self.find_latest_calibration(self.calibration_set)
+            self.wl_calib_qp, self.wl_calib_qm = self.find_latest_calibration()
 
     def get_datetime_uuid_exposure(self):
         """
@@ -160,12 +161,12 @@ class Ispeximage(object):
         exposure = match.groupdict()['exposure_seq']  # E0, E1, E2, E3, or E4
         return f"{datestr}_{timestr}_{uuid}_{exposure}", match
         
-    def find_latest_calibration(self, calibration_set_path=None):
+    def find_latest_calibration(self):
         """
         Return the latest calibration coefficients for the camera.
         Generate a folder for cal files if the device is new to us.
         """
-        if calibration_set_path is None:
+        if self.calibration_set is None:
             # where should the calibration files be located based on the device model?
             cal_path = os.path.join(self.calibration_root, self.dev_model_sanitised)
             if not os.path.exists(cal_path):
@@ -178,7 +179,7 @@ class Ispeximage(object):
                 self.log.info(f"No calibration sets found for {self.device_model} in {cal_path}.")
                 return None
 
-            pattern = re.compile(r"(?P<datestr>\d{8})_(?P<timestr>\d{4})_(?P<uuid>\d{4})")
+            pattern = re.compile(r"(?P<datestr>\d{8})_(?P<timestr>\d{4})_(?P<uuid>[0-9A-Fa-f]{4})_(?P<exposure>[0-9A-Za-z]{2})")
             caltimes = []
             for cal_set in cal_sets:
                 match = pattern.match(os.path.basename(cal_set))
@@ -187,23 +188,28 @@ class Ispeximage(object):
                     continue
                 date = int(match.groupdict()['datestr'])  # Date in YYYYMMDD format
                 time = int(match.groupdict()['timestr'])  # Time in HHMM format
-                uuid = int(match.groupdict()['uuid'])     # UUID
-                caltimes.append(f"%Y%m%d%H%M")
+                uuid = match.groupdict()['uuid']     # UUID
+                exposure = match.groupdict()['exposure']  # Exposure
+                caltimes.append(date + time/10000)
 
-            calibration_set_path = cal_sets[np.argmax(caltimes)][0]
+            calibration_set = cal_sets[np.argmax(caltimes)]
+            # FIXME Use E3 exposure until we have a way to decide which is best for calibration.
+            calibration_set = calibration_set[0:-2]+'E3'
 
-            if calibration_set_path == -1:
+            if calibration_set == -1:
                 if self.type == 'observation':
                     raise FileNotFoundError(f"No calibration sets found for {self.device_model} in {cal_path}. Unable to process iSPEX image.")
                 return None
+            else:
+                self.log.info(f"Using latest calibration set: {calibration_set}")
 
         # load wavelength calibration coefficients from the specified calibration path
-        wl_calibs_qp = glob.glob(os.path.join(calibration_set_path, "*wavelength_calibration_Qp.npy"))
-        wl_calibs_qm = glob.glob(os.path.join(calibration_set_path, "*wavelength_calibration_Qm.npy"))
+        wl_calibs_qp = glob.glob(os.path.join(calibration_set, "*wavelength_calibration_Qp.npy"))
+        wl_calibs_qm = glob.glob(os.path.join(calibration_set, "*wavelength_calibration_Qm.npy"))
         if (len(wl_calibs_qp) == 0) or (len(wl_calibs_qm) == 0):
-            raise FileNotFoundError(f"Wavelength calibration - missing record in: {calibration_set_path}")
+            raise FileNotFoundError(f"Wavelength calibration - missing record in: {calibration_set}")
         if (len(wl_calibs_qp) != 1) or (len(wl_calibs_qm) != 1):
-            raise FileNotFoundError(f"Wavelength Calibration - too many records in: {calibration_set_path}")
+            raise FileNotFoundError(f"Wavelength Calibration - too many records in: {calibration_set}")
         self.wl_calib_qp = np.load(wl_calibs_qp[0])
         self.wl_calib_qm = np.load(wl_calibs_qm[0])
 
@@ -284,8 +290,9 @@ class Ispeximage(object):
         x = np.arange(self.img_raw_RGBG.shape[2])                                   #  (along-spectrum length of image)
         xp = np.repeat(x[:,np.newaxis], bayer_Qp.shape[0], axis=1).T                #  (width of Q slice along-slit, length of image)
         xm = np.repeat(x[:,np.newaxis], bayer_Qm.shape[0], axis=1).T                #  
-        yp = np.arange(self.end_qp-self.start_qp)                                   #  (width of Q slice along-slit,)
-        ym = np.arange(self.end_qm-self.start_qm)                                   #  
+        slit_center_row = self.get_slit_center_row()
+        yp = np.arange(self.start_qp, self.end_qp) - slit_center_row
+        ym = np.arange(self.start_qm, self.end_qm) - slit_center_row
         coeff_fit = np.array([np.polyval(c, yp) for c in self.wl_calib_qp]).T       #  (width of Q slice along-slit, 3)
         wavelengths_qp = np.array([np.polyval(c_fit, x) for c_fit in coeff_fit])    #  (width of Q slice along-slit, length of image)
         coeff_fit = np.array([np.polyval(c, ym) for c in self.wl_calib_qm]).T       #  
@@ -341,8 +348,9 @@ class Ispeximage(object):
 
         # produce a polynomial fit through the R, G, B points found in previous step
         x = np.arange(self.slice_qm_rgb.shape[1])   # (2016) - along projection axis
-        yp = np.arange(self.slice_qp_rgb.shape[0])  # (e.g. 53) - along slit axis
-        ym = np.arange(self.slice_qm_rgb.shape[0])  # (e.g. 393) - along slit axis
+        slit_center_row = self.get_slit_center_row()
+        yp = np.arange(self.start_qp, self.end_qp) - slit_center_row
+        ym = np.arange(self.start_qm, self.end_qm) - slit_center_row
         lines_fit_qp = self._fit_fluorescent_lines(lines_qp, yp)
         lines_fit_qm = self._fit_fluorescent_lines(lines_qm, ym)
 
@@ -356,8 +364,8 @@ class Ispeximage(object):
         # Calculate the spectral resolution (FWHM in nm) for all rows
         resolution_Qp = self.resolution(self.slice_qp_rgb, dispersion_qp)
         resolution_Qm = self.resolution(self.slice_qm_rgb, dispersion_qm)
-        self.log.info(f"Median FWHM resolution Qp: {np.nanmedian(resolution_Qp)} nm")
-        self.log.info(f"Median FWHM resolution Qm: {np.nanmedian(resolution_Qm)} nm")
+        self.log.info(f"Median FWHM resolution Qp: {np.nanmedian(resolution_Qp):.2f} nm")
+        self.log.info(f"Median FWHM resolution Qm: {np.nanmedian(resolution_Qm):.2f} nm")
 
         # Fit a wavelength relation for each row, meaning: try to fit a polynomial to the 3 lines (R, G, B) with 3 coefficients
         # Using an ax^2 + bx + c function with the coefficients to match the wavelength, where x = the pixel value that corresponds with R,G,B
@@ -377,25 +385,25 @@ class Ispeximage(object):
         np.save(os.path.join(cal_save_path, f"{self.datetimeuuid}_{self.exposure_sequence}_wavelength_calibration_Qp.npy"), coefficients_qp)
 
         # Convert the input image pixel values to wavelengths values using the coefficients
-        def calculate_wavelengths(coeff, x, y):
-            coeff_fit = np.array([np.polyval(c, y) for c in coeff]).T
-            wavelengths = np.array([np.polyval(c_fit, x) for c_fit in coeff_fit])
-            return wavelengths
-
-        wavelengths_qp = calculate_wavelengths(coefficients_qp, x, yp)
-        wavelengths_qm = calculate_wavelengths(coefficients_qm, x, ym)
+        #def calculate_wavelengths(coeff, x, y):
+        #    coeff_fit = np.array([np.polyval(c, y) for c in coeff]).T
+        #    wavelengths = np.array([np.polyval(c_fit, x) for c_fit in coeff_fit])
+        #    return wavelengths
+        #
+        #wavelengths_qp = calculate_wavelengths(coefficients_qp, x, yp)
+        #wavelengths_qm = calculate_wavelengths(coefficients_qm, x, ym)
 
         if self.output_plots:
             self.plot_fluorescent_lines_double(qx_y_grids=[yp, ym],
                                             qx_line_positions=[lines_qp, lines_qm],
                                             qx_line_fits=[lines_fit_qp, lines_fit_qm],
-                                            qx_offsets=[self.start_qp, self.start_qm])
+                                            qx_offsets=[slit_center_row, slit_center_row])
 
             #plot the lines, the fit and the dispersion and save to file
             self.plot_fluorescent_lines_dispersion([yp, ym],
                                                    [lines_qp, lines_qm],
                                                    [lines_fit_qp, lines_fit_qm],
-                                                   [self.start_qp, self.start_qm],
+                                                   [slit_center_row, slit_center_row],
                                                    [dispersion_qp, dispersion_qm])
 
     def find_areas(self):
@@ -509,6 +517,19 @@ class Ispeximage(object):
             self.check_areas = False
             raise
 
+    def get_slit_center_row(self):
+        """
+        Return the observed slit center along the image's row axis.
+        """
+        if self.slit_area_mask is None:
+            raise ValueError("The slit area mask must be found first.")
+
+        slit_rows = np.flatnonzero(np.any(self.slit_area_mask == 1, axis=1))
+        if slit_rows.size == 0:
+            raise ValueError("The slit area mask does not contain any slit pixels.")
+
+        return (slit_rows[0] + slit_rows[-1]) / 2
+
     def imshowthis(self, image, label='tmp.png'):
         if image.ndim == 3:
             # normalise image to 0-1 range
@@ -603,11 +624,11 @@ class Ispeximage(object):
             self.background_uncertainty_qm = np.nanstd(layer_interp_qm - layer_original_qm) * 2.0
             self.background_uncertainty_relative_qp = ((np.nanstd(layer_interp_qx - layer_original_qx))/np.nanmean(layer_original_qx)) * 200.0
             self.background_uncertainty_relative_qm = ((np.nanstd(layer_interp_qm - layer_original_qm))/np.nanmean(layer_original_qm)) * 200.0
-            self.log.info(f"Uncertainty background 2 sigma for layer {i} qp:\
-                           {self.background_uncertainty_qp} ({self.background_uncertainty_relative_qp:2.2f} %)")
-            self.log.info(f"Uncertainty background 2 sigma for layer {i} qm:\
-                           {self.background_uncertainty_qm} ({self.background_uncertainty_relative_qm:2.2f} %)")
-
+            
+            self.log.info((f"Uncertainty background 2 sigma for layer {i} qp:"
+                           f"{self.background_uncertainty_qp:2.2f} ({self.background_uncertainty_relative_qp:2.2f} %)"))
+            self.log.info((f"Uncertainty background 2 sigma for layer {i} qm:"
+                           f"{self.background_uncertainty_qm:2.2f} ({self.background_uncertainty_relative_qm:2.2f} %)"))
             # Replace the NaN values in the original background_slice with the interpolated values
             layer[np.isnan(layer)] = layer_interpolated[np.isnan(layer)]
             self.background[...,i] = layer
